@@ -16,9 +16,33 @@ from .escalation import (
     Gatekeeper,
 )
 from .grader import Criterion, GradeResult, Rubric, grade
-from .instruments import CheckResult, InstrumentPanel, default_panel
+from .installs import (
+    WOLFRAM_CAPABILITY_ID,
+    WOLFRAM_PERMISSIONS,
+    check_wolfram_permissions,
+    verify_wolfram_live,
+    wolfram_oracle_proposal,
+)
+from .instruments import (
+    CheckResult,
+    InstrumentPanel,
+    OracleAnswer,
+    OracleTransportError,
+    check_wolfram_recompute,
+    default_panel,
+    extract_numeric_claims,
+    register_wolfram_check,
+    wolfram_live_transport,
+)
 from .judge import Judge, JudgeError
 from .orchestrator import CrewRunner, RunReport
+from .receipts import (
+    ENTRY_TYPE_ORACLE_DIVERGENCE,
+    ENTRY_TYPE_ORACLE_RECOMPUTE,
+    ORACLE_LANE,
+    oracle_divergence_fields,
+    oracle_recompute_fields,
+)
 from .supervise import (
     SupervisionState,
     Supervisor,
@@ -81,6 +105,22 @@ __all__ = [
     "InstrumentPanel",
     "CheckResult",
     "default_panel",
+    "check_wolfram_recompute",
+    "extract_numeric_claims",
+    "register_wolfram_check",
+    "wolfram_live_transport",
+    "OracleAnswer",
+    "OracleTransportError",
+    "oracle_recompute_fields",
+    "oracle_divergence_fields",
+    "ENTRY_TYPE_ORACLE_RECOMPUTE",
+    "ENTRY_TYPE_ORACLE_DIVERGENCE",
+    "ORACLE_LANE",
+    "WOLFRAM_CAPABILITY_ID",
+    "WOLFRAM_PERMISSIONS",
+    "check_wolfram_permissions",
+    "wolfram_oracle_proposal",
+    "verify_wolfram_live",
     "Gatekeeper",
     "EscalationRequest",
     "ActionClass",

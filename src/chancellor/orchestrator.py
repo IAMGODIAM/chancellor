@@ -5,14 +5,19 @@ For each ready node, in dependency order:
   2. the instrument panel checks the artifact — any failure (including an
      instrument error or a check that never answers) rejects it and
      HALTS the run, fail-closed
-  3. if the artifact requests a gated action, the Gatekeeper decides —
+  3. when a Wolfram transport was explicitly provided, the oracle step
+     recomputes the artifact's numeric claims and files oracle
+     receipts — a mismatch BLOCKS the node for a human (the artifact
+     is not failed outright, the numbers are never averaged); an
+     unavailable oracle halts as an instrument failure
+  4. if the artifact requests a gated action, the Gatekeeper decides —
      a denial blocks the node and halts the run for a human
-  4. the artifact is graded against the rubric — grading is not opt-in:
+  5. the artifact is graded against the rubric — grading is not opt-in:
      a node either requires scores or declares itself ungraded on the
      graph; a scores-less artifact on a graded node halts the run.
      A "fail" verdict rejects the node; a "revise" verdict REQUEUES it
      (revise means revise) until its attempt cap, then fails it
-  5. accepted outputs complete the node; run state persists to disk
+  6. accepted outputs complete the node; run state persists to disk
 
 Governance by construction (W1): production runs are built with
 CrewRunner.governed(...), which REQUIRES a non-empty panel, a rubric,
@@ -30,18 +35,58 @@ is set, graded nodes take their scores from the provider, computed over
 the artifact's text; the artifact itself never carries scores. Without
 a provider, the legacy artifact-carried scores remain the input (the
 test-only paths use them), and a scores-less artifact still halts.
+
+Oracle recompute (recon §8 Step 4, wolf-from-alpha): a runner may
+carry a `wolfram_transport` — the Wolfram|Alpha oracle, injected
+explicitly, never by default. When one is set, every artifact's stated
+numeric claims are recomputed through it (Step 1's deterministic
+extractor + transport) after the panel passes and before the gate:
+a match files an `oracle_recompute` receipt per claim and the run
+proceeds ON THE JUDGE'S VERDICT — the match is evidence for the
+arithmetic, never a grade, and the agreement is cited in the gate
+receipt's `detail` when the node carries a gate action. A mismatch
+files the recompute receipt (match=false) plus an `oracle_divergence`
+entry citing it, and the node BLOCKS for a human (or, in council use,
+the rotated non-author checker as a cure packet) — the artifact is
+not failed outright and the two numbers are never averaged. An
+unavailable oracle (501 / timeout / 401-403) or an unreceiptable
+recompute halts as an instrument failure, fail-closed. Without a
+transport the oracle step does not exist and default behavior is
+unchanged. Receipts ride the gatekeeper's audit log; a transport with
+no audit log attached halts fail-closed rather than verifying
+silently. The panel's own `wolfram_recompute` check and the runner's
+transport are alternative wirings of the same recompute — pass one,
+never both (both present is refused at the oracle step, before any
+oracle call is made).
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 
-from .escalation import ActionClass, EscalationRequest, Gatekeeper
+from .escalation import (
+    REFUSAL_ORACLE_DIVERGENCE,
+    ActionClass,
+    EscalationRequest,
+    Gatekeeper,
+)
 from .grader import Rubric, grade
-from .instruments import InstrumentPanel
+from .instruments import (
+    MAX_WOLFRAM_CLAIMS,
+    WOLFRAM_CHECK_NAME,
+    WOLFRAM_CHECK_TIMEOUT_S,
+    InstrumentPanel,
+    OracleTransport,
+    OracleTransportError,
+    UncheckableClaimError,
+    extract_numeric_claims,
+)
+from .receipts import oracle_divergence_fields, oracle_recompute_fields
 from .task_graph import AttemptCapError, NodeStatus, TaskGraph, TaskNode
 
 # A worker maps a node -> artifact dict.
@@ -78,6 +123,8 @@ class CrewRunner:
         gatekeeper: Gatekeeper | None = None,
         state_path: str | Path | None = None,
         score_provider: Callable | None = None,
+        wolfram_transport: OracleTransport | None = None,
+        wolfram_timeout_s: float = WOLFRAM_CHECK_TIMEOUT_S,
     ):
         """The low-level constructor. Every governance layer is optional
         here, which makes this the TEST-ONLY path — production code must
@@ -85,7 +132,14 @@ class CrewRunner:
 
         `score_provider`: optional callable (node, artifact) -> scores
         dict. When set, it — not the artifact — is where graded nodes'
-        scores come from (score provenance: the Judge, in production)."""
+        scores come from (score provenance: the Judge, in production).
+        `wolfram_transport`: optional Wolfram oracle transport
+        (query -> OracleAnswer). When set, the governed oracle step
+        recomputes each artifact's numeric claims and files
+        oracle receipts on the gatekeeper's audit log (Step 4); when
+        unset, the oracle step does not exist. `wolfram_timeout_s` is
+        the oracle step's total bound across all claims (default
+        150.0 s, the Wolfram lane's ceiling)."""
         self.graph = graph
         self.workers = workers
         self.panel = panel
@@ -93,6 +147,8 @@ class CrewRunner:
         self.gatekeeper = gatekeeper
         self.state_path = Path(state_path) if state_path else None
         self.score_provider = score_provider
+        self.wolfram_transport = wolfram_transport
+        self.wolfram_timeout_s = wolfram_timeout_s
         self.is_governed = False
 
     @classmethod
@@ -106,11 +162,17 @@ class CrewRunner:
         gatekeeper: Gatekeeper,
         state_path: str | Path | None = None,
         score_provider: Callable | None = None,
+        wolfram_transport: OracleTransport | None = None,
+        wolfram_timeout_s: float = WOLFRAM_CHECK_TIMEOUT_S,
     ) -> CrewRunner:
         """The production constructor. All three governance layers are
         required, and the panel must be non-empty — a governed runner
         that cannot check, grade, or gate is a contradiction, and it is
-        refused at construction, not discovered mid-run."""
+        refused at construction, not discovered mid-run.
+
+        `wolfram_transport` is opt-in only: pass it to wire the Step 4
+        oracle step into the run (receipted recompute + divergence
+        halt); omit it and the run behaves exactly as before."""
         if panel is None:
             raise ValueError("governed runner requires an instrument panel")
         if len(panel) == 0:
@@ -130,6 +192,8 @@ class CrewRunner:
             gatekeeper=gatekeeper,
             state_path=state_path,
             score_provider=score_provider,
+            wolfram_transport=wolfram_transport,
+            wolfram_timeout_s=wolfram_timeout_s,
         )
         runner.is_governed = True
         return runner
@@ -240,6 +304,188 @@ class CrewRunner:
             f"action_class must be an ActionClass or string, got {type(value).__name__}"
         )
 
+    # -- oracle recompute (Step 4) ----------------------------------------
+
+    @staticmethod
+    def _oracle_call(transport: OracleTransport, query: str, timeout_s: float):
+        """One oracle call under its own bound. A transport that does
+        not answer within the remaining budget is a timeout, never a
+        pass — the same contract as instruments._call_oracle, restated
+        here so the receipted step owns its own bound."""
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(transport, query)
+            return future.result(timeout=timeout_s)
+        except concurrent.futures.TimeoutError as exc:
+            raise OracleTransportError(
+                f"oracle query timed out after {timeout_s:.1f}s: {query!r}"
+            ) from exc
+        finally:
+            executor.shutdown(wait=False)
+
+    def _oracle_recompute(
+        self, node: TaskNode, artifact: object, report: RunReport
+    ) -> tuple[bool, str]:
+        """The Step 4 oracle step. Runs only when a Wolfram transport
+        was explicitly provided; otherwise returns (True, "") and the
+        run behaves exactly as before.
+
+        Returns (proceed, citation): proceed False means the run halted
+        (the report already carries the halt); citation is the
+        oracle-agreement line for the gate receipt's `detail` when
+        every claim matched, else "".
+
+        Match: an `oracle_recompute` receipt (match=true) is filed per
+        claim and the run proceeds — on the Judge's verdict, which the
+        oracle never changes. Mismatch: the recompute receipt
+        (match=false) plus an `oracle_divergence` entry citing it are
+        filed, and the node BLOCKS for a human — the artifact is not
+        failed outright and the two numbers are never averaged.
+        Oracle unavailable (transport error, timeout, unparseable
+        answer, missing interpretation) or an unreceiptable recompute
+        halts as an instrument failure, fail-closed."""
+        transport = self.wolfram_transport
+        if transport is None:
+            return True, ""
+        if self.panel is not None and WOLFRAM_CHECK_NAME in self.panel.checks:
+            return self._fail_node(
+                node,
+                report,
+                "instrument failure: oracle recompute is wired twice — "
+                "the panel already carries wolfram_recompute and a "
+                "transport was also passed to the runner; pass one, "
+                "never both (no oracle call made)",
+            ), ""
+        audit_log = (
+            self.gatekeeper.audit_log
+            if self.gatekeeper is not None
+            else None
+        )
+        if audit_log is None:
+            return self._fail_node(
+                node,
+                report,
+                "instrument failure: oracle receipts cannot be filed — "
+                "no audit log attached to the gatekeeper (fail-closed)",
+            ), ""
+        try:
+            claims = extract_numeric_claims(artifact)
+        except UncheckableClaimError as exc:
+            return self._fail_node(
+                node,
+                report,
+                f"instrument failure: oracle recompute — uncheckable "
+                f"claim: {exc}",
+            ), ""
+        if len(claims) > MAX_WOLFRAM_CLAIMS:
+            return self._fail_node(
+                node,
+                report,
+                "instrument failure: oracle recompute — "
+                f"{len(claims)} claims exceed the {MAX_WOLFRAM_CLAIMS}-"
+                "claim cap per artifact (no oracle call made)",
+            ), ""
+        deadline = time.monotonic() + self.wolfram_timeout_s
+        for claim in claims:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._fail_node(
+                    node,
+                    report,
+                    "instrument failure: oracle recompute timed out "
+                    f"after {self.wolfram_timeout_s:.1f}s — a timeout is "
+                    "a failure, never a pass",
+                ), ""
+            try:
+                answer = self._oracle_call(transport, claim.query, remaining)
+            except OracleTransportError as exc:
+                return self._fail_node(
+                    node,
+                    report,
+                    f"instrument failure: oracle unavailable: {exc}",
+                ), ""
+            except Exception as exc:  # FAIL-CLOSED: any transport error
+                return self._fail_node(
+                    node,
+                    report,
+                    "instrument failure: oracle transport error: "
+                    f"{type(exc).__name__}: {exc}",
+                ), ""
+            if not answer.interpretation:
+                return self._fail_node(
+                    node,
+                    report,
+                    "instrument failure: oracle answer for query "
+                    f"{claim.query!r} carries no input interpretation — "
+                    "a number without knowing what Wolfram computed "
+                    "cannot be trusted",
+                ), ""
+            if answer.result is None:
+                return self._fail_node(
+                    node,
+                    report,
+                    "instrument failure: oracle answer for query "
+                    f"{claim.query!r} is unparseable (no numeric result)",
+                ), ""
+            delta = abs(answer.result - claim.claim_value)
+            match = delta <= claim.tolerance
+            try:
+                recompute = audit_log.record_entry(
+                    oracle_recompute_fields(
+                        query=claim.query,
+                        interpretation=answer.interpretation,
+                        wolfram_result=str(answer.result),
+                        artifact_claim=claim.claim_value,
+                        tolerance=claim.tolerance,
+                        match=match,
+                    )
+                )
+            except Exception as exc:  # record-or-halt: unreceipted
+                return self._fail_node(
+                    node,
+                    report,
+                    "instrument failure: oracle receipt write failed: "
+                    f"{type(exc).__name__}: {exc}",
+                ), ""
+            if not match:
+                try:
+                    audit_log.record_entry(
+                        oracle_divergence_fields(
+                            recompute_seqs=[recompute["seq"]],
+                            worker_value=claim.claim_value,
+                            oracle_value=answer.result,
+                            delta=delta,
+                            query=claim.query,
+                        )
+                    )
+                except Exception as exc:  # record-or-halt: unreceipted
+                    return self._fail_node(
+                        node,
+                        report,
+                        "instrument failure: oracle divergence receipt "
+                        f"write failed: {type(exc).__name__}: {exc}",
+                    ), ""
+                reason = (
+                    f"oracle divergence ({REFUSAL_ORACLE_DIVERGENCE}): "
+                    f"query {claim.query!r} — artifact claims "
+                    f"{claim.claim_value}, oracle recomputed "
+                    f"{answer.result}, delta {delta} exceeds tolerance "
+                    f"{claim.tolerance}; decision returns to a human "
+                    "(see oracle_divergence receipt)"
+                )
+                self.graph.block(node.id, reason)
+                report.blocked.append(node.id)
+                report.halted = True
+                report.halt_reason = f"node {node.id}: {reason}"
+                self._persist()
+                return False, ""
+        citation = (
+            "oracle agreement: wolfram recomputed "
+            f"{len(claims)}/{len(claims)} numeric claims and matched "
+            "(see oracle_recompute receipts)"
+        )
+        return True, citation
+
     # -- one node -------------------------------------------------------------
 
     # CC 25 (radon) — the governed path in one visible flow: check,
@@ -269,6 +515,16 @@ class CrewRunner:
                     node, report, f"instrument failure: {panel_result.halt_reason}"
                 )
 
+        # Oracle recompute (Step 4) — opt-in only: runs only when a
+        # Wolfram transport was explicitly provided. A match files its
+        # receipts and the run proceeds on the Judge's verdict; a
+        # mismatch blocks the node for a human; an unavailable oracle
+        # halts as an instrument failure. Without a transport this
+        # step does not exist.
+        proceed, oracle_citation = self._oracle_recompute(node, artifact, report)
+        if not proceed:
+            return False
+
         # Escalation gate — a denied gate blocks the node and halts the run.
         if (
             self.gatekeeper is not None
@@ -279,6 +535,17 @@ class CrewRunner:
                 req = self._coerce_request(node, artifact["action"])
             except ValueError as exc:
                 return self._fail_node(node, report, str(exc))
+            if oracle_citation:
+                # Match: the oracle agreement is cited in the gate
+                # receipt's detail. The request is copied, never
+                # mutated in place — the artifact's own action is
+                # untouched.
+                detail = (
+                    f"{req.detail}; {oracle_citation}"
+                    if req.detail
+                    else oracle_citation
+                )
+                req = replace(req, detail=detail)
             try:
                 decision = self.gatekeeper.authorize(req)
             except Exception as exc:

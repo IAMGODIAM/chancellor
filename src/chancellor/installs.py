@@ -100,6 +100,119 @@ INSTALL_FAILURE_BUDGET = 3  # consecutive failed attempts per commission (§1.6)
 PROBATION_WINDOW_USES = _receipts.PROBATION_WINDOW_USES
 
 
+# ------------------------------------------------------- the Wolfram capability
+# Recon §8 Step 3 (wolf-from-alpha): the Wolfram|Alpha oracle enters
+# through this same governed arc as the named capability
+# ``wolfram-oracle`` — proposed, checked, decided, receipted,
+# verified live, reversible; probation window of 10 receipted uses
+# (PROBATION_WINDOW_USES); two graded strikes inside the window, or
+# one one-strike event (pin drift / out-of-permission action),
+# suspends (capability_suspension).
+#
+# Permissions, exactly: query the "E5 Council Pipes" LLM API lane
+# only. No other hosts, no other scopes. The permission check
+# (check_wolfram_permissions) refuses anything outside that lane.
+#
+# Routine calls are ``compute`` invocations, auto-approved by policy
+# (frame v2, clause 6: growth is governed — the credential decision
+# was already made and receipted at install time, so a routine
+# recompute does not re-open the credential gate; the install arc's
+# probation and strike rules are what watch it).
+#
+# Custody is the hard line: no AppID, no key material, no env var
+# holding a secret anywhere in this module. The live verifier below
+# calls the connector helper (wolfram.py verify); the helper carries
+# the credential through the connector's dynamic-credentials flow.
+WOLFRAM_CAPABILITY_ID = "wolfram-oracle"
+WOLFRAM_LANE = _receipts.ORACLE_LANE
+WOLFRAM_PERMISSION = "wolfram-llm-api"
+WOLFRAM_PERMISSIONS: tuple[str, ...] = (WOLFRAM_PERMISSION,)
+WOLFRAM_HELPER_PATH = (
+    Path.home() / "workspace" / "custom-connectors" / "custom.wolframalpha" / "bin" / "wolfram.py"
+)
+
+
+def wolfram_oracle_proposal(
+    *,
+    manifest_pin: str,
+    source_dir: Path | None = None,
+) -> BundleProposal:
+    """The Wolfram capability's proposal for the install arc: id
+    ``wolfram-oracle``, exactly the Wolfram-lane permission, no cost
+    surface. Routine Wolfram calls after install are ``compute``
+    invocations, auto-approved by policy (frame v2, clause 6) — the
+    credential decision was made and receipted at install time."""
+    return BundleProposal(
+        bundle_id=WOLFRAM_CAPABILITY_ID,
+        source_dir=Path(source_dir) if source_dir is not None else Path("/tmp"),
+        manifest={
+            "schema": "e5.foundry.bundle.v1",
+            "bundle_id": WOLFRAM_CAPABILITY_ID,
+            "kind": "capability",
+            "provides": [WOLFRAM_CAPABILITY_ID],
+            "cost_surface": "none",
+            "effect_class": "R",
+            "lane": WOLFRAM_LANE,
+        },
+        manifest_pin=manifest_pin,
+        permissions_requested=WOLFRAM_PERMISSIONS,
+    )
+
+
+def check_wolfram_permissions(permissions_requested: tuple[str, ...] | list[str]) -> None:
+    """Fail-closed permission check for the Wolfram capability: the
+    requested permissions must be exactly the Wolfram LLM API lane
+    — nothing more, nothing less. Raises InstallError otherwise, so
+    an out-of-lane permission never reaches the gate."""
+    if tuple(permissions_requested) != WOLFRAM_PERMISSIONS:
+        raise InstallError(
+            "wolfram-oracle permissions must be exactly "
+            f"{list(WOLFRAM_PERMISSIONS)} (the {WOLFRAM_LANE} lane); "
+            f"got {list(permissions_requested)}"
+        )
+
+
+def verify_wolfram_live(
+    *,
+    helper_path: Path | None = None,
+    runner: Any = None,
+    timeout: int = 180,
+) -> dict[str, Any]:
+    """The arc's verified-live step for wolfram-oracle: run the
+    connector helper's ``verify`` liveness read (``wolfram.py
+    verify`` — a harmless 2+2 read through the connector's
+    credential flow) and require status 200 with ok true. Fail-closed:
+    a missing helper, a non-zero exit, an unparseable reply, or an
+    ok-false reply all raise InstallError — the install never
+    proceeds unverified. ``runner`` is injectable so tests can stub
+    the subprocess call and never touch the live lane."""
+    helper = Path(helper_path) if helper_path is not None else WOLFRAM_HELPER_PATH
+    run = runner if runner is not None else subprocess.run
+    try:
+        proc = run(
+            [sys.executable, str(helper), "verify"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise InstallError(f"wolfram helper absent at {helper}: {exc}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InstallError(f"wolfram verify could not run: {exc}") from exc
+    if proc.returncode != 0:
+        raise InstallError(
+            "wolfram verify failed "
+            f"(rc {proc.returncode}): {(proc.stderr or '').strip()[:400]}"
+        )
+    try:
+        result = json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        raise InstallError("wolfram verify returned unparseable output") from exc
+    if not isinstance(result, dict) or result.get("status") != 200 or result.get("ok") is not True:
+        raise InstallError(f"wolfram verify did not confirm liveness: {result!r}")
+    return result
+
+
 class InstallError(RuntimeError):
     """The install machinery itself failed (as opposed to a refusal,
     which is a receipted outcome). Fail-closed: nothing is in effect."""
@@ -1252,6 +1365,73 @@ class InstallGovernor:
             },
         )
         return decision_entry
+
+    # ------------------------------------------------- Wolfram capability
+    def run_wolfram_arc(
+        self,
+        proposal: BundleProposal,
+        verb: str = "install",
+        **kwargs: Any,
+    ) -> ArcResult:
+        """The wolfram-oracle install arc: the permission check fires
+        first — anything outside the "E5 Council Pipes" LLM API lane
+        refuses here as install-out-of-scope (receipted, never
+        reaching the manager or the gate) — then the ordinary arc
+        runs. The verifier is NOT invoked here and NOT by the offline
+        demo: nothing installs the capability in the demo path; live
+        verification is the separate verify_wolfram_live intake
+        below, after the arc lands at installed-unverified."""
+        if proposal.bundle_id != WOLFRAM_CAPABILITY_ID:
+            outcome = self._scope_refusal(
+                proposal,
+                verb,
+                f"bundle {proposal.bundle_id} is not the Wolfram capability "
+                f"({WOLFRAM_CAPABILITY_ID})",
+            )
+            return ArcResult(
+                verb=verb,
+                bundle_id=proposal.bundle_id,
+                stage_reached="refused-scope",
+                preflight=outcome,
+                refusal_state=REFUSAL_INSTALL_OUT_OF_SCOPE,
+            )
+        try:
+            check_wolfram_permissions(proposal.permissions_requested)
+        except InstallError as exc:
+            outcome = self._scope_refusal(proposal, verb, str(exc))
+            return ArcResult(
+                verb=verb,
+                bundle_id=proposal.bundle_id,
+                stage_reached="refused-scope",
+                preflight=outcome,
+                refusal_state=REFUSAL_INSTALL_OUT_OF_SCOPE,
+            )
+        return self.run_arc(proposal, verb, **kwargs)
+
+    def verify_wolfram_live(
+        self,
+        proposal: BundleProposal,
+        arc: ArcResult,
+        *,
+        verifier: Any = None,
+        helper_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Beat-2 intake for wolfram-oracle. Runs the connector
+        helper's ``verify`` liveness read (via ``verifier``, default
+        verify_wolfram_live above); on a passing read it opens
+        probation through the ordinary verify_live path, with the
+        verifier's report as the Beat-2 report. On any failure it
+        raises InstallError and opens nothing — the install fails
+        closed, never installs unverified."""
+        check = verifier if verifier is not None else verify_wolfram_live
+        if verifier is None:
+            result = check(helper_path=helper_path)
+        else:
+            result = check()
+        report = _canonical(result)
+        return self.verify_live(
+            proposal, arc, beat2_report=report, beat2_passed=True
+        )
 
     # ------------------------------------------------------- probation P2
     def record_use(
