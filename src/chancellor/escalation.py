@@ -75,6 +75,16 @@ REFUSAL_CAP_CEILING_EXCEEDED = "cap-ceiling-exceeded"
 REFUSAL_CAP_COMMAND_UNAVAILABLE = "cap-command-unavailable"
 REFUSAL_FRAME_MISMATCH = "frame-mismatch"
 REFUSAL_VERIFICATION_FAILED = "verification-failed"
+# The oracle-divergence halt's named state (recon §8 Step 4,
+# wolf-from-alpha): when the Wolfram oracle disagrees with a judged
+# number, the run halts for a human (or, in council use, for the
+# rotated non-author checker as a cure packet) and an
+# oracle_divergence entry is filed on the audit log — the node is
+# BLOCKED, never failed outright, and the two numbers are never
+# averaged. Named here in the refusal vocabulary, wired in
+# chancellor.orchestrator, like the cap states (wired in the manager)
+# and frame-mismatch (the verifier's named failure).
+REFUSAL_ORACLE_DIVERGENCE = "oracle-divergence"
 
 # The install register (frame v2, clause 6): the Foundry manager's
 # pre-flight states, the scope check, and the budget fold, mapped
@@ -103,6 +113,7 @@ REFUSAL_STATES: frozenset[str] = frozenset(
         REFUSAL_CAP_COMMAND_UNAVAILABLE,
         REFUSAL_FRAME_MISMATCH,
         REFUSAL_VERIFICATION_FAILED,
+        REFUSAL_ORACLE_DIVERGENCE,
         REFUSAL_INSTALL_INCOMPATIBLE,
         REFUSAL_INSTALL_UNLICENSED,
         REFUSAL_INSTALL_PIN_MISMATCH,

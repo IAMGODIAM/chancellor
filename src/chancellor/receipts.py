@@ -743,6 +743,119 @@ def capability_use_fields(
     }
 
 
+# ------------------------------------------------- oracle (Wolfram) entries
+# Recon §8 Step 2 (wolf-from-alpha): the Wolfram|Alpha oracle's
+# recomputation and divergence records, as caller-shaped entries on
+# the unchanged chain discipline — the log stamps schema / seq /
+# prev_hash / entry_hash / frame; the caller never sets them. No new
+# checkpoint logic; these are ordinary chained entries under frame v2.
+#
+# The oracle computes; it never judges. oracle_recompute is filed
+# for matches AND mismatches alike, so agreement is countable and
+# silence is never read as agreement. oracle_divergence is filed
+# whenever a mismatch occurs (the gate layer files it on halt; this
+# lane provides the entry type and its validation).
+ENTRY_TYPE_ORACLE_RECOMPUTE = "oracle_recompute"
+ENTRY_TYPE_ORACLE_DIVERGENCE = "oracle_divergence"
+
+# The Wolfram lane, cited verbatim on every oracle entry so a later
+# reader can re-run the exact computation: the AppID of the
+# "E5 Council Pipes" app, registered for the Wolfram|Alpha LLM API.
+# No credential material travels with the citation — the lane name
+# only; the AppID itself reaches the program only through the
+# connector's dynamic-credentials flow.
+ORACLE_LANE = "E5 Council Pipes LLM API"
+
+
+def _require_number(value: object, field_name: str) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number")
+    return value
+
+
+def _require_positive_number(value: object, field_name: str) -> int | float:
+    number = _require_number(value, field_name)
+    if number <= 0:
+        raise ValueError(f"{field_name} must be positive")
+    return number
+
+
+def _require_bool(value: object, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a bool")
+    return value
+
+
+def _require_nonempty_str(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
+def oracle_recompute_fields(
+    *,
+    query: str,
+    interpretation: str,
+    wolfram_result: str,
+    artifact_claim: int | float,
+    tolerance: int | float,
+    match: bool,
+    ts: float | None = None,
+) -> dict:
+    """Field body for an oracle_recompute entry: one checked claim.
+    ``query`` is the short single-purpose query sent to the Wolfram
+    lane; ``interpretation`` is Wolfram's stated reading of it;
+    ``wolfram_result`` is the oracle's answer; ``artifact_claim`` is
+    the number the artifact asserted; ``tolerance`` is the stated,
+    preregistered tolerance the comparison used; ``match`` is whether
+    the two agreed within that tolerance. Fail-closed: a missing or
+    mistyped required field raises — no partial receipt is filed."""
+    return {
+        "entry_type": ENTRY_TYPE_ORACLE_RECOMPUTE,
+        "ts": time.time() if ts is None else ts,
+        "lane": ORACLE_LANE,
+        "query": _require_nonempty_str(query, "query"),
+        "interpretation": _require_nonempty_str(interpretation, "interpretation"),
+        "wolfram_result": _require_nonempty_str(wolfram_result, "wolfram_result"),
+        "artifact_claim": _require_number(artifact_claim, "artifact_claim"),
+        "tolerance": _require_positive_number(tolerance, "tolerance"),
+        "match": _require_bool(match, "match"),
+    }
+
+
+def oracle_divergence_fields(
+    *,
+    recompute_seqs: list[int],
+    worker_value: int | float,
+    oracle_value: int | float,
+    delta: int | float,
+    query: str,
+    ts: float | None = None,
+) -> dict:
+    """Field body for an oracle_divergence entry: filed whenever a
+    mismatch occurs. ``recompute_seqs`` cites the oracle_recompute
+    entry (or entries) the divergence rests on, by chain seq;
+    ``worker_value`` / ``oracle_value`` are the two numbers that
+    disagreed; ``delta`` is their difference; ``query`` is the query
+    text, so a later reader can re-run the exact computation.
+    Fail-closed: a missing or mistyped required field raises — no
+    partial receipt is filed."""
+    if not isinstance(recompute_seqs, list) or not recompute_seqs:
+        raise ValueError("recompute_seqs must be a non-empty list of seqs")
+    return {
+        "entry_type": ENTRY_TYPE_ORACLE_DIVERGENCE,
+        "ts": time.time() if ts is None else ts,
+        "lane": ORACLE_LANE,
+        "recompute_seqs": [
+            _require_count(s, "recompute_seqs[]") for s in recompute_seqs
+        ],
+        "worker_value": _require_number(worker_value, "worker_value"),
+        "oracle_value": _require_number(oracle_value, "oracle_value"),
+        "delta": _require_number(delta, "delta"),
+        "query": _require_nonempty_str(query, "query"),
+    }
+
+
 # --------------------------------------------------------------------- chain errors
 class ChainIntegrityError(RuntimeError):
     """Raised when an existing log's chained entries fail verification
