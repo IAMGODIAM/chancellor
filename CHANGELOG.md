@@ -13,6 +13,15 @@ a GitHub Release, so its entry is assembled from the README's own
 "What's new in 1.1.0" section. The words are the releases' own in
 every case.*
 
+## [1.2.4] — 2026-12-10
+
+The checkpoint verifier learns the Worker's signature. **Worker-built chains carry Ed25519-signed v2 checkpoints, and the stock verifier could not check them — it spoke only the HMAC development signer. `verify_log` now accepts a Worker public key (`--checkpoint-pubkey`, PEM file, JWK file, `@jwk-file`, or inline JWK JSON, with `--checkpoint-keyid`) and verifies the Ed25519 signature with `openssl pkeyutl`.** The new signer is verify-only: it holds a public key and cannot sign, so no private key material ever enters the module, and the package stays stdlib-only.
+
+- **Proven on a Worker-built chain.** A 3-entry Worker-shaped chain sealed with a v2 Ed25519 checkpoint (keyid `chancellor-checkpoint-ed25519-v1`) verifies exit 0 via PEM file, JWK file, `@jwk-file`, inline JWK, and `--proof`; a tampered score is refused (`entry_hash_mismatch: seq 1`); a tampered signature and a wrong public key both fail; without the flag the chain reproduces the original divergence (`checkpoint_signature_invalid`). The #14 HMAC regression still passes exit 0.
+- **Nothing else changes.** Same code as 1.2.3 on every other path; the version bump and this entry are the only other changes in the release.
+
+The suite stands at **297 passing** — the same 297 as 1.2.3 — with the Ed25519 path proven on a Worker-built chain as above.
+
 ## [1.2.3] — 2026-11-05
 
 The rectification release: **the 1.2.2 source distribution shipped its test suite without files the suite requires, so the suite could not run from the downloaded artifact at all. 1.2.3 makes the source artifact self-testing.** No product behavior changes on any shipped path, and the hackathon submission is untouched — the portal record stands on 1.2.2 exactly as submitted. This release corrects the public download, not the entry.
