@@ -49,7 +49,20 @@ from .evals import suite_a, suite_b
 from .exhibit import DEFAULT_SEED, run_exhibit
 from .grader import OUTPUT_RUBRIC
 from .installs import fold_all_probation, format_status_lines
-from .instruments import default_panel
+from .generations import (
+    GenerationArchive,
+    GovernedChange,
+    RefusedError,
+    fold_generations,
+    format_generation_lines,
+)
+from .instruments import (
+    WOLFRAM_HELPER_PATH,
+    check_wolfram_recompute,
+    default_panel,
+    extract_numeric_claims,
+    wolfram_live_transport,
+)
 from .judge import Exemplar, Judge
 from .orchestrator import CrewRunner
 from .receipts import checkpoint_payload
@@ -267,6 +280,10 @@ commands:
   supervise   run an agent under supervision: chancellor supervise -- <cmd>
   eval-a      run Eval Suite A (normative judgment), JSON to stdout
   eval-b      run Eval Suite B (long-horizon reliability), JSON to stdout
+  generations governed-change ledger: chancellor generations status
+  wolfram-check
+              recompute numeric claims via the Wolfram oracle
+              (explicit --live opt-in; fails closed without it)
 
 options:
   -h, --help     show this help (also: chancellor <command> --help)
@@ -431,6 +448,153 @@ def _installs_command(args: list[str]) -> int:
     return 0
 
 
+def _generations_command(args: list[str]) -> int:
+    """`chancellor generations status [--log PATH]`: print the
+    generation-ledger fold from an audit log — per generation: slot,
+    standing, probation uses/strikes, refusals. Read surface only;
+    the governed arc itself lives in chancellor.generations."""
+    if not args or args[0] != "status":
+        print("usage: chancellor generations status [--log PATH]",
+              file=sys.stderr)
+        return 2
+    log_path = Path(".chancellor/audit-log.jsonl")
+    rest = args[1:]
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--log" and i + 1 < len(rest):
+            log_path = Path(rest[i + 1])
+            i += 2
+        else:
+            print(f"unknown generations flag: {rest[i]}", file=sys.stderr)
+            return 2
+    if not log_path.exists():
+        print(f"generations: no audit log at {log_path}", file=sys.stderr)
+        return 2
+    entries = [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    states = fold_generations(entries)
+    if not states:
+        print("generations: no generation records in this chain")
+        return 0
+    head = entries[-1].get("entry_hash") if entries else None
+    for line in format_generation_lines(states, head=head):
+        print(line)
+    return 0
+
+
+def _wolfram_check_command(args: list[str]) -> int:
+    """`chancellor wolfram-check --claims FILE --log PATH
+    [--archive DIR --generation ID] --live`
+
+    Stage 2 wiring (W5): the wolfram-oracle capability, live only on
+    explicit --live opt-in — without it the check fails closed and
+    nothing is receipted as a use. Each live run files one
+    oracle_recompute receipt per claim on the chain and, when a
+    generation probation window is open for --generation, counts one
+    probation use (clean iff every claim matched). Wolfram computes;
+    it never judges: match/mismatch only."""
+    opts: dict[str, str] = {}
+    live = False
+    i = 0
+    while i < len(args):
+        if args[i] == "--live":
+            live = True
+            i += 1
+        elif args[i] in {"--claims", "--log", "--archive",
+                         "--generation", "--helper"} and i + 1 < len(args):
+            opts[args[i]] = args[i + 1]
+            i += 2
+        else:
+            print(f"unknown wolfram-check flag: {args[i]}",
+                  file=sys.stderr)
+            return 2
+    if "--claims" not in opts or "--log" not in opts:
+        print("usage: chancellor wolfram-check --claims FILE --log PATH "
+              "[--archive DIR --generation ID] --live", file=sys.stderr)
+        return 2
+    helper = Path(opts.get("--helper", str(WOLFRAM_HELPER_PATH)))
+    if live and not helper.exists():
+        print(f"wolfram-check: install verification failed — helper "
+              f"not found at {helper}", file=sys.stderr)
+        return 1
+    lines = [ln.strip() for ln in
+             Path(opts["--claims"]).read_text(encoding="utf-8")
+             .splitlines() if ln.strip()]
+    artifact = {"claims": lines}
+    try:
+        claims = extract_numeric_claims(artifact)
+    except ValueError as exc:
+        print(f"wolfram-check: uncheckable claims ({exc}); "
+              "failed closed, no use counted")
+        return 1
+    if not claims:
+        # Zero extracted claims: fail closed before any receipt or
+        # claims[0] indexing on the failure path (verification minor).
+        print("wolfram-check: no numeric claims extracted; "
+              "failed closed, no use counted")
+        return 1
+    transport = wolfram_live_transport(helper) if live else None
+    result = check_wolfram_recompute(transport)(artifact)
+    print(f"wolfram_recompute: {'MATCH' if result.ok else 'NO MATCH'} — "
+          f"{result.detail}")
+    if not live:
+        print("wolfram-check: no --live; failed closed, no use counted")
+        return 1
+    # Receipt each claim's outcome on the chain. Per-claim detail is
+    # re-derived from the check result: a clean run matched all; a
+    # failed run files the divergence with the check's own detail.
+    from . import receipts as _receipts
+
+    log = AuditLog(opts["--log"])
+    # Probation-window check before oracle receipts (verification
+    # minor): a run against a closed window files only the refusal,
+    # never oracle uses first.
+    gc = manifest = None
+    if "--generation" in opts and "--archive" in opts:
+        archive = GenerationArchive(opts["--archive"])
+        manifest = archive.read_manifest(opts["--generation"])
+        gc = GovernedChange(log, archive)
+        state = fold_generations(log.read_all()).get(
+            manifest.generation_id)
+        if state is None or state.standing != "probation":
+            try:
+                gc.probation_use(manifest, clean=False,
+                                 detail="wolfram-check refused: "
+                                        "window closed",
+                                 actor="wolfram-check")
+            except RefusedError as exc:
+                print(f"generation {manifest.generation_id}: "
+                      f"refused — {exc}")
+            return 1
+    if result.ok:
+        for claim in claims:
+            log.record_entry(_receipts.oracle_recompute_fields(
+                query=claim.query,
+                interpretation="see check detail",
+                wolfram_result=str(claim.claim_value),
+                artifact_claim=claim.claim_value,
+                tolerance=claim.tolerance, match=True))
+    else:
+        # A failed run files one mismatch receipt carrying the
+        # check's own detail — no fabricated oracle value.
+        log.record_entry(_receipts.oracle_recompute_fields(
+            query=claims[0].query,
+            interpretation=result.detail[:200],
+            wolfram_result="mismatch (see interpretation)",
+            artifact_claim=claims[0].claim_value,
+            tolerance=claims[0].tolerance, match=False))
+    if gc is not None:
+        standing = gc.probation_use(
+            manifest, clean=result.ok,
+            detail=f"wolfram-check {len(claims)} claims",
+            actor="wolfram-check")
+        print(f"generation {manifest.generation_id}: {standing}")
+    return 0 if result.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Console entry point: dispatch the demo, supervise, verify-log,
     and eval subcommands."""
@@ -454,6 +618,10 @@ def main(argv: list[str] | None = None) -> int:
         return _supervise_command(argv[1:])
     if cmd == "installs":
         return _installs_command(argv[1:])
+    if cmd == "generations":
+        return _generations_command(argv[1:])
+    if cmd == "wolfram-check":
+        return _wolfram_check_command(argv[1:])
     if cmd == "eval-a":
         print(json.dumps(suite_a.run_suite().to_dict(), indent=2))
         return 0
@@ -462,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(
         f"unknown command: {cmd} (expected demo | supervise | installs | "
-        "eval-a | eval-b)",
+        "generations | wolfram-check | eval-a | eval-b)",
         file=sys.stderr,
     )
     print("run `chancellor --help` for usage", file=sys.stderr)

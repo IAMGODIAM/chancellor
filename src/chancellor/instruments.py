@@ -573,8 +573,15 @@ def parse_llm_answer(body: str) -> OracleAnswer:
     over: result None means unparseable, interpretation None means
     missing — both fail the check downstream."""
     interpretation = _section_text(body, "Input interpretation")
-    result_text = _section_text(body, "Decimal approximation") or _section_text(
-        body, "Result"
+    if interpretation is None:
+        # The live LLM API lane heads the section "Input:" (measured
+        # 2026-12-12, Stage 2 wiring); accept it as the same citation.
+        interpretation = _section_text(body, "Input")
+    result_text = (
+        _section_text(body, "Decimal approximation")
+        or _section_text(body, "Decimal form")  # live lane heading,
+        # measured 2026-12-12 Stage 2 wiring (100/8 answer)
+        or _section_text(body, "Result")
     )
     result = _leading_number(result_text) if result_text else None
     return OracleAnswer(result=result, interpretation=interpretation, raw=body)
