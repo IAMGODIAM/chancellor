@@ -45,13 +45,25 @@ With ``--proof <file>`` the verifier instead checks a holder-presented
 v2 inclusion proof against the newest checkpoint — standalone, the
 log is not consulted, and a proof whose tree_size disagrees with the
 checkpoint's log_size is refused (``proof_count_mismatch``).
+
+Worker-built chains carry Ed25519-signed v2 checkpoints (the
+endpoint's ``checkpoint-signer.js``, keyid
+``chancellor-checkpoint-ed25519-v1``). The default HMAC dev signer
+cannot verify those — pass the Worker's public key with
+``--checkpoint-pubkey <pem-or-jwk>`` (PEM file, JWK JSON file,
+``@jwk-file``, or inline JWK JSON) and the verifier checks the
+Ed25519 signature with ``openssl pkeyutl`` instead. The pubkey
+signer is verify-only: it holds no private key and cannot sign.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -85,6 +97,125 @@ def _load_jsonl(path: Path, failures: list[str]) -> list[dict] | None:
             failures.append(f"malformed_line: line {lineno} is not JSON")
             return None
     return rows
+
+
+# ------------------------------------------------- Ed25519 checkpoint keys
+# Worker-built chains carry Ed25519-signed v2 checkpoints (endpoint/
+# checkpoint-signer.js, keyid "chancellor-checkpoint-ed25519-v1").
+# Python's stdlib has no Ed25519, and this package stays stdlib-only,
+# so verification shells out to `openssl pkeyutl` — the same tool the
+# wiring lane used to prove the signatures firsthand. The public key
+# arrives via --checkpoint-pubkey as a PEM file or a JWK (inline JSON,
+# @file, or a .json path). VERIFY-ONLY: this signer holds a public key
+# and cannot sign (its sign() raises), so no private key material ever
+# enters this module.
+
+DEFAULT_CHECKPOINT_KEY_ID = "chancellor-checkpoint-ed25519-v1"
+
+_ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+
+
+def _b64url_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _jwk_to_pem(jwk: dict) -> bytes:
+    """Convert an Ed25519 public JWK ({"kty":"OKP","crv":"Ed25519","x":...})
+    to a PEM public key via openssl. Raises ValueError on a bad JWK."""
+    if jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
+        raise ValueError("checkpoint JWK must be kty=OKP, crv=Ed25519")
+    try:
+        raw = _b64url_decode(str(jwk["x"]))
+    except Exception as exc:
+        raise ValueError(f"checkpoint JWK x is not valid base64url: {exc}") from exc
+    if len(raw) != 32:
+        raise ValueError("checkpoint JWK x must decode to 32 bytes")
+    spki_der = _ED25519_SPKI_PREFIX + raw
+    with tempfile.TemporaryDirectory(prefix="chancellor-pubkey-") as td:
+        der_path = Path(td) / "pub.der"
+        pem_path = Path(td) / "pub.pem"
+        der_path.write_bytes(spki_der)
+        proc = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-inform", "DER",
+             "-in", str(der_path), "-out", str(pem_path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0 or not pem_path.exists():
+            raise ValueError(
+                "openssl could not convert the checkpoint JWK to PEM: "
+                f"{(proc.stderr or '').strip()}"
+            )
+        return pem_path.read_bytes()
+
+
+class Ed25519PubkeySigner:
+    """Verify-only Ed25519 signer for Worker-minted checkpoints.
+
+    Implements the receipts.Signer protocol's verify() (and key_id) so
+    checkpoint_signature_valid() accepts it; sign() raises — this
+    signer holds a public key only and can never mint a checkpoint.
+    Verification runs `openssl pkeyutl -verify -rawin` over the DSSE
+    PAE bytes; any openssl failure reads False (fail-closed).
+    """
+
+    def __init__(self, pubkey_pem: bytes, key_id: str = DEFAULT_CHECKPOINT_KEY_ID):
+        if not pubkey_pem.startswith(b"-----BEGIN PUBLIC KEY-----"):
+            raise ValueError("checkpoint public key must be a PEM PUBLIC KEY")
+        self._pubkey_pem = pubkey_pem
+        self.key_id = key_id
+
+    @classmethod
+    def from_pem_file(cls, path: str | Path, key_id: str = DEFAULT_CHECKPOINT_KEY_ID):
+        return cls(Path(path).read_bytes(), key_id)
+
+    @classmethod
+    def from_jwk(cls, jwk: dict, key_id: str = DEFAULT_CHECKPOINT_KEY_ID):
+        return cls(_jwk_to_pem(jwk), key_id)
+
+    def sign(self, data: bytes) -> bytes:
+        raise NotImplementedError(
+            "Ed25519PubkeySigner is verify-only (public key); it cannot sign"
+        )
+
+    def verify(self, data: bytes, sig: bytes) -> bool:
+        if len(sig) != 64:
+            return False
+        try:
+            with tempfile.TemporaryDirectory(prefix="chancellor-ed25519-") as td:
+                pub = Path(td) / "pub.pem"
+                payload = Path(td) / "pae.bin"
+                sigf = Path(td) / "sig.bin"
+                pub.write_bytes(self._pubkey_pem)
+                payload.write_bytes(data)
+                sigf.write_bytes(sig)
+                proc = subprocess.run(
+                    ["openssl", "pkeyutl", "-verify", "-pubin",
+                     "-inkey", str(pub), "-rawin",
+                     "-in", str(payload), "-sigfile", str(sigf)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                return proc.returncode == 0
+        except Exception:
+            return False
+
+
+def load_checkpoint_pubkey_signer(spec: str, key_id: str) -> Ed25519PubkeySigner:
+    """Build an Ed25519PubkeySigner from a --checkpoint-pubkey value:
+    inline JWK JSON (starts with '{'), '@path' to a JWK JSON file, a
+    '.json' path (JWK file), or any other path (PEM public-key file)."""
+    text = spec.strip()
+    if text.startswith("{"):
+        return Ed25519PubkeySigner.from_jwk(json.loads(text), key_id)
+    if text.startswith("@"):
+        return Ed25519PubkeySigner.from_jwk(
+            json.loads(Path(text[1:]).read_text(encoding="utf-8")), key_id
+        )
+    path = Path(text)
+    if path.suffix == ".json":
+        return Ed25519PubkeySigner.from_jwk(
+            json.loads(path.read_text(encoding="utf-8")), key_id
+        )
+    return Ed25519PubkeySigner.from_pem_file(path, key_id)
 
 
 # CC 30 (radon) — the verifier's checklist: one branch per failure
@@ -899,12 +1030,34 @@ def _resolve_main(argv: list[str]) -> int:
         default=None,
         help="checkpoint sidecar path (default: <log>.checkpoints.jsonl)",
     )
+    parser.add_argument(
+        "--checkpoint-pubkey",
+        default=None,
+        help="verify Ed25519-signed v2 checkpoints with this public key "
+        "(PEM file, JWK JSON file, @JWK-file, or inline JWK JSON) "
+        "instead of the HMAC dev signer — required for Worker-built chains",
+    )
+    parser.add_argument(
+        "--checkpoint-keyid",
+        default=DEFAULT_CHECKPOINT_KEY_ID,
+        help="keyid the checkpoint signature must carry (default: "
+        "chancellor-checkpoint-ed25519-v1)",
+    )
     args = parser.parse_args(argv)
 
     if not Path(args.log).exists():
         print(f"error: log not found: {args.log}", file=sys.stderr)
         return 2
-    result = resolve_manifest(args.log, args.manifest, checkpoint_path=args.checkpoints)
+    signer = None
+    if args.checkpoint_pubkey:
+        try:
+            signer = load_checkpoint_pubkey_signer(
+                args.checkpoint_pubkey, args.checkpoint_keyid
+            )
+        except Exception as exc:
+            print(f"error: --checkpoint-pubkey unreadable: {exc}", file=sys.stderr)
+            return 2
+    result = resolve_manifest(args.log, args.manifest, checkpoint_path=args.checkpoints, signer=signer)
     if result.manifest_entry is not None:
         m = result.manifest_entry
         print(
@@ -968,7 +1121,30 @@ def main(argv: list[str] | None = None) -> int:
         "against the newest checkpoint in the sidecar — standalone: "
         "the log is not consulted",
     )
+    parser.add_argument(
+        "--checkpoint-pubkey",
+        default=None,
+        help="verify Ed25519-signed v2 checkpoints with this public key "
+        "(PEM file, JWK JSON file, @JWK-file, or inline JWK JSON) "
+        "instead of the HMAC dev signer — required for Worker-built chains",
+    )
+    parser.add_argument(
+        "--checkpoint-keyid",
+        default=DEFAULT_CHECKPOINT_KEY_ID,
+        help="keyid the checkpoint signature must carry (default: "
+        "chancellor-checkpoint-ed25519-v1)",
+    )
     args = parser.parse_args(argv)
+
+    signer = None
+    if args.checkpoint_pubkey:
+        try:
+            signer = load_checkpoint_pubkey_signer(
+                args.checkpoint_pubkey, args.checkpoint_keyid
+            )
+        except Exception as exc:
+            print(f"error: --checkpoint-pubkey unreadable: {exc}", file=sys.stderr)
+            return 2
 
     if args.proof is not None:
         cp_path = (
@@ -984,7 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"error: proof file unreadable: {exc}", file=sys.stderr)
             return 2
-        result = verify_holder_proof(cp_path, proof)
+        result = verify_holder_proof(cp_path, proof, signer=signer)
         print(
             f"checkpoints: {result.checkpoints}, "
             f"checkpoint log_size: {result.checkpoint_log_size}"
@@ -1003,6 +1179,7 @@ def main(argv: list[str] | None = None) -> int:
     result = verify_log(
         args.log,
         checkpoint_path=args.checkpoints,
+        signer=signer,
         allow_legacy_prefix=args.allow_legacy_prefix,
         allow_uncheckpointed=args.allow_uncheckpointed,
     )
