@@ -13,6 +13,54 @@ a GitHub Release, so its entry is assembled from the README's own
 "What's new in 1.1.0" section. The words are the releases' own in
 every case.*
 
+## [1.3.0] — 2026-12-13
+
+Governed change enters the product. Improvement now arrives as a
+**generation** under **probation**, recorded in a **generation ledger**
+around an immutable kernel — never as autonomous self-promotion, and
+nothing judge-facing ships from this machinery. Additive release: no
+existing behavior changes on any shipped path; the new surface is
+`chancellor generations` and the `chancellor.generations` module.
+
+- **Stage 0 — the generation ledger.** A generation manifest schema
+  (filed in an archive outside the package, hashed into its proposal
+  receipt, immutable thereafter), generation receipt types on the
+  unchanged hash chain, and fold/status lines for
+  `chancellor generations`. A self-approval attempt is refused and the
+  refusal itself is receipted.
+- **Stage 1 — the shadow runner.** A proposed generation is evaluated
+  in a subprocess sandbox against a sealed corpus, under a declared
+  permissions tuple and caps, with receipts-only output. Permissions
+  are task scope under containment only — gate rights are
+  inexpressible in the permission schema, and any manifest reaching
+  for governance vocabulary is refused at validation.
+- **Stage 2 — probation.** A live capability generation (the
+  Wolfram|Alpha oracle first) serves a probationary window counted
+  in receipted uses, with promotion, quarantine, and rollback each
+  receipted end to end. Author, evaluator, and approver are distinct
+  identities, enforced in the actuator.
+- **The kernel is the fixed point.** Gate semantics, rubric, frozen
+  metric, and refusal mechanism are hashed into every generation
+  receipt (`e5.chancellor_kernel.v1`). A generation may propose
+  capability or configuration change; it may never propose gate
+  change. Amending the kernel is a visible act: new version, new
+  hash, old pair retained so earlier receipts still fold.
+
+**Naming freeze (public vocabulary):** *governed change*,
+*probation*, *generation ledger*. No other names for this machinery
+ship on public surfaces.
+
+The suite stands at **426 passing** with Ruff
+format and lint at zero findings and mypy clean.
+
+- **License.** Chancellor is now MIT-licensed (see LICENSE); the prior proprietary hackathon-build terms are replaced.
+
+**Calibration posture unchanged:** judge verdicts remain labeled
+*uncalibrated* under the interim calibration rule, exactly as in
+1.2.3. The Suite A calibration gate has not passed; no Suite A score
+is claimed. Signatures remain tamper-evidence under the development
+signer, not non-repudiation, as documented.
+
 ## [1.2.3] — 2026-11-05
 
 The rectification release: **the 1.2.2 source distribution shipped its test suite without files the suite requires, so the suite could not run from the downloaded artifact at all. 1.2.3 makes the source artifact self-testing.** No product behavior changes on any shipped path, and the hackathon submission is untouched — the portal record stands on 1.2.2 exactly as submitted. This release corrects the public download, not the entry.

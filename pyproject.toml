@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chancellor"
-version = "1.2.3"
+version = "1.3.0"
 description = "Chancellor — governance for long-running agents on the Meta Model API. Work runs as a durable task graph that survives crashes; a separate judge model grades every consequential output; and spending, sending, publishing, or using credentials stops at a human gate that leaves a signed receipt."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Proprietary — hackathon build, see Official Rules (Oct 26) for IP terms" }
+license = { text = "MIT" }
 authors = [{ name = "Israel Lee Armstead" }]
 # Deliberately zero runtime dependencies: stdlib only, so the demo runs anywhere.
 dependencies = []

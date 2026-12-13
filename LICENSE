@@ -1,20 +1,21 @@
-PROPRIETARY — Chancellor
+MIT License
 
-Copyright (c) 2026 Israel Lee Armstead / E5 Enclave Inc. All rights reserved.
+Copyright (c) 2026 Israel Lee Armstead / E5 Enclave Inc.
 
-This repository is published for the Meta Global AI Developer Hackathon
-(Cerebral Valley) so that the work can be read, run, and verified. Under
-the hackathon's Official Rules (Oct 26), publication grants the review
-rights the competition requires — and nothing further.
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-No license is granted to copy, modify, distribute, or reuse the code,
-documentation, or artwork in this repository, in whole or in part, for
-any other purpose, without prior written permission from the copyright
-holder.
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
-The development record in BUILD-LOG.md and the measurements quoted in
-README.md may be cited with attribution.
-
-For the avoidance of doubt: nothing in this license limits the rights
-granted to the hackathon's organizers under the event waiver in respect
-of the submitted entry.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
